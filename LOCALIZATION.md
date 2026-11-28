@@ -33,7 +33,7 @@ English layout overrides live in `localization/layout.css`. Character and situat
 
 There is no saved-chat translation or schema migration. Existing `baibai_book` settings, `bbs_leaf` message extras, chat metadata, IDs, variable keys, and public interfaces stay unchanged. Unicode character names and custom variable paths are not rewritten.
 
-Item and variable annotations accept both their legacy Chinese verbs and the English verbs. Newly generated annotations use English. Chinese date and age readers remain available; the age reader also accepts English forms such as `20 years old` and `about 20`.
+Item and variable annotations accept both their legacy Chinese verbs and the English verbs. Newly generated annotations use English. Variable removals are written as `Removed`; the `Delete` lines written by earlier English builds are still recognized, hidden and replaced on rewrite. Chinese date and age readers remain available; the age reader also accepts English forms such as `20 years old` and `about 20`.
 
 An exact saved copy of any of the five current upstream default templates, or the previous 1.3.2 summary/compression defaults, is recognized without changing the stored text, including Windows line endings. Runtime requests and the prompt editor use the English built-in version. Customized templates, summaries, notes, variable meanings, lorebooks, character cards, and past chats remain as written; use **Restore default** in the prompt editor if you want to replace a customized Chinese template.
 

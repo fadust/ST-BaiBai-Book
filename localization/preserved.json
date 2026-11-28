@@ -85,7 +85,7 @@
   },
   {
     "file": "memory/timeTag.ts",
-    "text": "\\\\b[^>]*>[ \\\\t]*\\\\r?\\\\n(?:[ \\\\t]*(?:设定|变更|新增|删除|Set|Changed|Added|Removed)\\\\s+[^\\\\r\\\\n]*(?:\\\\r?\\\\n))+[ \\\\t]*<\\\\/"
+    "text": "\\\\b[^>]*>[ \\\\t]*\\\\r?\\\\n(?:[ \\\\t]*(?:设定|变更|新增|删除|Set|Changed|Added|Removed|Delete)\\\\s+[^\\\\r\\\\n]*(?:\\\\r?\\\\n))+[ \\\\t]*<\\\\/"
   },
   {
     "file": "memory/timeRel.ts",

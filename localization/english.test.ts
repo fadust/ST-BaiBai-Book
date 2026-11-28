@@ -12,7 +12,7 @@ import {
 } from '@/memory/prompts';
 import { parseItemLogText, fmtVarOpsInline, finalizeVarOps } from '@/memory/apply';
 import { weekdayLabel, relativeTimeLabel, ageDisplay } from '@/memory/timeRel';
-import { readItemsTagText, readVarsTagText, writeItemLogTag, writeVarLogTag, TIME_TAG_PROMPT } from '@/memory/timeTag';
+import { ensureHideRegexRegistered, readItemsTagText, readVarsTagText, writeItemLogTag, writeVarLogTag, TIME_TAG_PROMPT } from '@/memory/timeTag';
 import { extractJsonObject } from '@/memory/json';
 import { NPC_AFFINITY_FIELDS } from '@/memory/npcRelations';
 import { performUpdate } from '@/memory/update';
@@ -192,6 +192,31 @@ describe('saved-chat compatibility', () => {
       expect(readVarsTagText(writeVarLogTag('Story', inline))).toBe(inline);
     }
     expect(fmtVarOpsInline([{ op: 'set', path: 'relationship.Alice', value: 5 }])).toContain('Set ');
+  });
+  it('writes remove annotations that stay managed and hidden, including 1.3.5 Delete lines', () => {
+    apiSettings.summaryOnlyMode = false;
+    const inline = fmtVarOpsInline([
+      { op: 'add', path: 'gold', delta: -30 },
+      { op: 'remove', path: 'factions', key: 'Iron Guild' },
+    ]);
+    expect(inline).toBe('Changed gold -30\nRemoved factions.Iron Guild');
+    const regex: Array<Record<string, unknown>> = [];
+    const ctx = { extensionSettings: { regex }, saveSettingsDebounced: () => {} };
+    vi.stubGlobal('window', { SillyTavern: { getContext: () => ctx } });
+    try {
+      ensureHideRegexRegistered();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const script = regex.find(s => /bbs_vars/.test(String(s.findRegex)));
+    const literal = String(script?.findRegex).match(/^\/([\s\S]*)\/([a-z]*)$/)!;
+    for (const body of [inline, 'Changed gold -30\nDelete factions.Iron Guild']) {
+      const message = writeVarLogTag('Story', body);
+      // Exactly one managed block survives a rewrite, so re-summaries do not stack notes.
+      expect((writeVarLogTag(message, body).match(/<bbs_vars>/g) ?? []).length).toBe(1);
+      expect(readVarsTagText(message)).toBe(body);
+      expect(message.replace(new RegExp(literal[1], literal[2]), '')).not.toContain('bbs_vars');
+    }
   });
   it('keeps stored keys, variable paths, operations and affinity values', () => {
     const fixture = { summary: 'Saved story', items: { add: [{ name: '剑', qty: 2 }] }, vars: [{ op: 'set', path: '关系.小明', value: 5 }] };

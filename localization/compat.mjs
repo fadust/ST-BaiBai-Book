@@ -27,19 +27,24 @@ export const patches = {
     ["      try {\n        await summarizeBatchWork(chat, block, sender);\n      } catch (e) {\n        // 整块失败(已含重试)→ 回退:逐楼单独摘。单楼也可能失败(写 lastError),失败楼留作待摘,不中断后续。\n        console.log('[柏宝书] 批量块失败,回退逐楼:', e instanceof Error ? e.message : String(e));\n        for (const f of block) {\n          if (!isAiFloor(chat[f]) || leafValid(chat[f])) continue; // 已被填或非 AI 楼:跳过\n          try {\n            await summarizeFloorWork(chat, f, sender);\n          } catch (e2) {\n            engineState.lastError = e2 instanceof Error ? e2.message : String(e2);\n          }\n        }\n      }",
       '      // Replay each message through full extraction so later requests see earlier state.\n      for (const f of block) {\n        if (batchState.cancelRequested) { cancelled = true; break; }\n        if (!isAiFloor(chat[f]) || (!opts.rebuild && leafValid(chat[f]))) continue;\n        try {\n          await summarizeFloorWork(chat, f, sender, { replaceLeaf: opts.rebuild ? getLeaf(chat[f]) ?? undefined : undefined });\n          done++;\n        } catch (e) {\n          engineState.lastError = e instanceof Error ? e.message : String(e);\n        }\n        batchState.done = done;\n      }'],
     ['done = floors.filter(f => leafValid(chat[f])).length;\n      batchState.done = done;', 'batchState.done = done;'],
+    // Speaker role in the summary transcript is singular; the catalog's 角色 is the plural Characters tab.
+    ["const tag = m.is_user ? '用户' : '角色';", "const tag = m.is_user ? 'User' : 'Character';"],
   ],
   'memory/apply.ts': [
     ['(获得|消耗|失去)\\s+', '(获得|消耗|失去|Gained|Consumed|Lost)\\s+'],
     ['(?:\\s+(\\d+))?$/)', '(?:\\s+(\\d+))?$/i)'],
     ["m[1] === '获得'", "(m[1] === '获得' || m[1].toLowerCase() === 'gained')"],
+    // The catalog maps 删除 to the Delete button label; annotation readers expect Removed.
+    ["remove: '删除' };", "remove: 'Removed' };"],
   ],
   'memory/timeTag.ts': [
     ['(获得|消耗|失去)\\s+', '(获得|消耗|失去|Gained|Consumed|Lost)\\s+'],
-    ['(设定|变更|新增|删除)\\s+', '(设定|变更|新增|删除|Set|Changed|Added|Removed)\\s+'],
+    ['(设定|变更|新增|删除)\\s+', '(设定|变更|新增|删除|Set|Changed|Added|Removed|Delete)\\s+'],
     ['(?:获得|消耗|失去)', '(?:获得|消耗|失去|Gained|Consumed|Lost)'],
-    ['(?:设定|变更|新增|删除)', '(?:设定|变更|新增|删除|Set|Changed|Added|Removed)'],
+    ['(?:设定|变更|新增|删除)', '(?:设定|变更|新增|删除|Set|Changed|Added|Removed|Delete)'],
     ['/^(获得|消耗|失去|Gained|Consumed|Lost)\\s+/', '/^(获得|消耗|失去|Gained|Consumed|Lost)\\s+/i'],
-    ['/^(设定|变更|新增|删除|Set|Changed|Added|Removed)\\s+/', '/^(设定|变更|新增|删除|Set|Changed|Added|Removed)\\s+/i'],
+    // Delete is accepted so annotations written by 1.3.5 builds stay hidden and managed.
+    ['/^(设定|变更|新增|删除|Set|Changed|Added|Removed|Delete)\\s+/', '/^(设定|变更|新增|删除|Set|Changed|Added|Removed|Delete)\\s+/i'],
   ],
   'memory/timeRel.ts': [
     ["const WEEKDAY_NAMES = ['日', '一', '二', '三', '四', '五', '六'];", "const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];"],
@@ -78,6 +83,12 @@ export const patches = {
     ['summaryMaxChars: 360', 'summaryMaxChars: 2100'],
     ['summaryMaxChars: 180', 'summaryMaxChars: 1050'],
     ['resummary2Targets(a.content.length)', "resummary2Targets((a.content.trim().match(/\\S+/g) ?? []).length)"],
+    // {{char}} fallback names one character, not the Characters tab.
+    ["char: a.char || '角色',", "char: a.char || 'Character',"],
+  ],
+  'pages/vars/index.vue': [
+    // Tier button means one character's chats; the shared catalog entry is the plural tab name.
+    ["char: { label: '角色',", "char: { label: 'Character',"],
   ],
   'pages/settings/index.vue': [
     ['<script setup lang="ts">', '<script setup lang="ts">\nimport { isLegacyBuiltinPrompt } from "@/memory/prompts";'],

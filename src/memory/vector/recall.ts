@@ -14,7 +14,8 @@
  */
 
 import { getContext, type STMessage } from '@/st/context';
-import { apiSettings, engineActiveHere } from '@/api/settings';
+import { apiSettings, engineActiveHere, resolveVectorModel } from '@/api/settings';
+import { trackActiveChat } from '@/st/chatScope';
 import type { VecHit } from '@/api/baibaoku';
 import { vecSearch } from './store';
 import { getLeaf, leafValid } from '../apply';
@@ -151,13 +152,20 @@ function saveRecallCache(cache: RecallCache): void {
  * 注入深度只改变同一文本的位置,不改变检索结果,故不计入并可直接复用缓存。
  */
 function recallParamFingerprint(cfg: typeof apiSettings.vector.recall): string {
-  return [
+  const models = (['embedding', 'queryRewrite', 'rerank'] as const).map(role => {
+    const { url, model } = resolveVectorModel(role);
+    return [url.trim(), model];
+  });
+  return fnv1a(JSON.stringify([
+    models,
+    apiSettings.vector.queryRewriteMaxTokens,
+    apiSettings.keepRecent,
     cfg.rerankCandidates,
     cfg.embeddingThreshold,
     cfg.rerankThreshold,
     cfg.fullTextCount,
     cfg.finalRecallCount,
-  ].join(',');
+  ]));
 }
 
 /**
@@ -168,7 +176,7 @@ function recallParamFingerprint(cfg: typeof apiSettings.vector.recall): string {
  *    取了它缓存永不命中、白做。取 user 之前的稳定 AI 楼才对。
  * 缺 chatId 或无 user 楼 → 返回 null,本轮不走缓存(照常实算)。
  */
-function buildRecallCacheKey(chat: STMessage[], cfg: typeof apiSettings.vector.recall): string | null {
+function buildRecallCacheKey(chat: STMessage[], database: string, scopes: string[], cfg: typeof apiSettings.vector.recall): string | null {
   const chatId = currentChatId();
   if (!chatId) return null;
 
@@ -190,7 +198,7 @@ function buildRecallCacheKey(chat: STMessage[], cfg: typeof apiSettings.vector.r
     }
   }
 
-  return `${chatId}|${userIdx}|${fnv1a(userText)}|${fnv1a(aiText)}|${recallParamFingerprint(cfg)}`;
+  return JSON.stringify([database, scopes, chatId, userIdx, fnv1a(userText), fnv1a(aiText), recallParamFingerprint(cfg)]);
 }
 
 let recalling = false;
@@ -238,11 +246,12 @@ export async function runVectorRecall(signal?: AbortSignal): Promise<void> {
     return;
   }
 
-  const cfg = apiSettings.vector.recall;
+  const cfg = { ...apiSettings.vector.recall };
   const scopes = recallScopes();
+  const isCurrent = trackActiveChat(ctx);
 
   // 缓存命中(重生成/翻页且召回输入未变):直接复用上次注入文本 + 调试快照,跳过整条管线。
-  const cacheKey = buildRecallCacheKey(chat, cfg);
+  const cacheKey = buildRecallCacheKey(chat, database, scopes, cfg);
   const cached = cacheKey ? loadRecallCache() : null;
   if (cacheKey && cached && cached.key === cacheKey) {
     fn(RECALL_INJECT_KEY, cached.text, IN_CHAT, recallInjectionDepth(), false, ROLE_SYSTEM, null);
@@ -259,10 +268,13 @@ export async function runVectorRecall(signal?: AbortSignal): Promise<void> {
     // 召回前先补齐窗口外缺失的向量索引(载入老聊天/向量后开 → 旧叶子可能从未索引),
     // 否则这些旧剧情会直接漏召回。只阻塞窗口外,窗口内交给防抖增量。
     await ensureRecallIndex(signal);
+    if (!isCurrent()) return;
 
     // 1) 查询重写(强制启用,无降级):得多条 query 向量 + rerank 用的 query 文本。
     // 重写失败/无 query 会抛错 → 落到外层 catch,清空注入槽、结束本次召回。
-    const { queryVectors, rerankQuery } = await resolveQueryVectors(signal);
+    const query = await resolveQueryVectors(isCurrent, signal);
+    if (!query || !isCurrent()) return;
+    const { queryVectors, rerankQuery } = query;
     if (!queryVectors.length) {
       setRecallStatus('未召回:查询重写未产出 query');
       clearRecallInjection();
@@ -276,6 +288,7 @@ export async function runVectorRecall(signal?: AbortSignal): Promise<void> {
       topK: Math.max(1, cfg.rerankCandidates),
       excludeLeafIds: exclude,
     });
+    if (!isCurrent()) return;
     setRecallEmbedding(
       results.map(h => ({
         leafId: h.leafId,
@@ -293,7 +306,8 @@ export async function runVectorRecall(signal?: AbortSignal): Promise<void> {
     }
 
     // 3) rerank(用 INTENT/重写 query;渠道未配 → 降级:用 embedding 序,score 复用 similarity)
-    const ranked = await rerankCandidates(rerankQuery, results, signal);
+    const { ranked, cacheable } = await rerankCandidates(rerankQuery, results, signal);
+    if (!isCurrent()) return;
 
     // 4) 分档 + 上限(now = 故事内最新时间,作相对时间参照点,对齐历史摘要注入)
     const now = latestStoryTime(chat);
@@ -303,8 +317,9 @@ export async function runVectorRecall(signal?: AbortSignal): Promise<void> {
     setRecallInjected(text);
     setRecallStatus(text ? '召回完成' : '召回完成:无内容达标,本回合未注入');
     // 实算成功才落缓存(失败/降级路径不缓存,下次重试)。存调试快照供命中时还原面板。
-    if (cacheKey) saveRecallCache({ key: cacheKey, text, debug: snapshotRecallDebug() });
+    if (cacheKey && cacheable) saveRecallCache({ key: cacheKey, text, debug: snapshotRecallDebug() });
   } catch (e) {
+    if (!isCurrent()) return;
     console.warn('[柏宝书向量] 召回失败(降级为不召回):', e);
     setRecallStatus(`失败:${e instanceof Error ? e.message : String(e)}`);
     clearRecallInjection();
@@ -343,9 +358,11 @@ function recordRerankDebug(
  * 重写失败 / 无 query → 直接抛错,由 runVectorRecall 结束本次召回(不再降级为单 query)。
  */
 async function resolveQueryVectors(
+  isCurrent: () => boolean,
   signal?: AbortSignal,
-): Promise<{ queryVectors: string[]; rerankQuery: string }> {
+): Promise<{ queryVectors: string[]; rerankQuery: string } | null> {
   const { intent, queries } = await rewriteQuery(signal);
+  if (!isCurrent()) return null;
   setRecallRewrite(intent, queries);
   if (!queries.length) throw new Error('查询重写未产出任何 query');
   // 检索向量:多条 Q(INTENT 偏长偏全文,留给 rerank,不进检索向量以免稀释)
@@ -359,8 +376,10 @@ interface RankedHit extends VecHit {
 }
 
 /** 对候选做 rerank;失败/未配置则用 embedding 相似度序降级。 */
-async function rerankCandidates(query: string, hits: VecHit[], signal?: AbortSignal): Promise<RankedHit[]> {
-  // rerank 渠道未配置 → 直接降级(embedTexts/resolveVectorModel 在 rerank 缺渠道时会抛错)
+async function rerankCandidates(query: string, hits: VecHit[], signal?: AbortSignal): Promise<{ ranked: RankedHit[]; cacheable: boolean }> {
+  const fallback = () => hits.map(h => ({ ...h, rerankScore: h.similarity }));
+  const config = resolveVectorModel('rerank');
+  if (!config.model || !config.url) return { ranked: fallback(), cacheable: true };
   try {
     // 全文精排:发楼层原文(mesFull,已含内嵌起止时间)给 rerank,语义比摘要更全;
     // 无原文(如种子叶子)退摘要 document,此时补 【故事时间】头给时间上下文。
@@ -376,12 +395,13 @@ async function rerankCandidates(query: string, hits: VecHit[], signal?: AbortSig
     });
     const order = await rerankDocuments(query, docs, hits.length, signal);
     // order 是 {index, score} 降序;映射回 hit
-    return order
-      .filter(o => hits[o.index])
-      .map(o => ({ ...hits[o.index], rerankScore: o.score }));
+    return {
+      ranked: order.filter(o => hits[o.index]).map(o => ({ ...hits[o.index], rerankScore: o.score })),
+      cacheable: true,
+    };
   } catch {
-    // 降级:保持 embedding 序,rerankScore 复用 similarity
-    return hits.map(h => ({ ...h, rerankScore: h.similarity }));
+    // 暂时降级，下一次仍尝试配置的重排模型。
+    return { ranked: fallback(), cacheable: false };
   }
 }
 

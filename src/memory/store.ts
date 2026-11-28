@@ -1,3 +1,4 @@
+import { trackActiveChat } from '@/st/chatScope';
 import { apiSettings, currentCharKey } from '@/api/settings';
 import { getContext, type STMessage } from '@/st/context';
 import { reactive } from 'vue';
@@ -115,10 +116,11 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null;
 export function scheduleLeafFlush(): void {
   const ctx = getContext();
   if (!ctx?.saveChat) return;
+  const isCurrent = trackActiveChat(ctx);
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = setTimeout(() => {
     flushTimer = null;
-    void ctx.saveChat();
+    if (isCurrent()) void ctx.saveChat();
   }, 1500);
 }
 
@@ -370,12 +372,11 @@ export function replaceVarsTemplate(tier: VarTier, tpl: VarTemplate): void {
   recomputeDerived();
 }
 
-/** 监听聊天切换:切走前 flush 未落盘叶子,切来后重载 */
+/** CHAT_CHANGED 发出时已进入新聊天，只重载新聊天的记忆。 */
 export function bindChatLifecycle() {
   const ctx = getContext();
   if (!ctx?.eventSource || !ctx?.eventTypes) return;
   ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
-    flushLeavesNow();
     loadMemory();
   });
   // 首次载入

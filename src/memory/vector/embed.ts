@@ -11,7 +11,6 @@
 
 import type { VectorEndpoint } from '@/api/settings';
 import { resolveVectorModel } from '@/api/settings';
-import { getContext } from '@/st/context';
 
 export class EmbedError extends Error {}
 
@@ -31,9 +30,9 @@ const RETRY_BACKOFF_MS = 800;
 export async function fetchWithTimeoutRetry(
   url: string,
   init: RequestInit,
-  opts: { timeoutSec: number; retries: number; label: string; externalSignal?: AbortSignal },
+  opts: { timeoutSec: number; retries: number; label: string; externalSignal?: AbortSignal; readStatus?: (response: Response) => Promise<number> },
 ): Promise<Response> {
-  const { timeoutSec, retries, label, externalSignal } = opts;
+  const { timeoutSec, retries, label, externalSignal, readStatus } = opts;
   const maxAttempts = Math.max(1, 1 + Math.max(0, retries));
   let lastErr: unknown;
 
@@ -54,8 +53,9 @@ export async function fetchWithTimeoutRetry(
     try {
       const resp = await fetch(url, { ...init, signal: ctrl.signal });
       // 5xx / 429 且还有重试机会 → 重试;其余(含 4xx)交调用方处理
-      if ((resp.status >= 500 || resp.status === 429) && attempt < maxAttempts - 1) {
-        lastErr = new EmbedError(`${label} API ${resp.status}`);
+      const status = readStatus ? await readStatus(resp) : resp.status;
+      if ((status >= 500 || status === 429) && attempt < maxAttempts - 1) {
+        lastErr = new EmbedError(`${label} API ${status}`);
       } else {
         return resp;
       }
@@ -116,7 +116,7 @@ function embeddingBase(url: string): string {
   return String(url || '')
     .replace(/\/+$/, '')
     .replace(/\/chat\/completions$/i, '')
-    .replace(/\/embeddings$/i, '');
+    .replace(/\/(?:embeddings|rerank)$/i, '');
 }
 
 interface EmbeddingRequest {
@@ -170,15 +170,7 @@ const EMBED_BATCH = 64;
 
 /** 发一批(≤EMBED_BATCH)文本的 embedding 请求,返回向量数组(顺序对应)。 */
 async function embedBatch(ep: VectorEndpoint, model: string, texts: string[], signal?: AbortSignal): Promise<Float32Array[]> {
-  if (ep.useHostProxy && isGeminiEndpoint(ep.url, model)) throw new EmbedError('Host embedding proxy requires an OpenAI-compatible endpoint.');
-  const host = getContext();
-  if (ep.useHostProxy && !host) throw new EmbedError('SillyTavern context unavailable for host embedding requests.');
-  const req: EmbeddingRequest = ep.useHostProxy ? {
-    endpoint: '/api/plugins/similharity/batch-embeddings',
-    headers: host!.getRequestHeaders(),
-    body: JSON.stringify({ source: 'vllm', apiUrl: embeddingBase(ep.url), apiKey: ep.key, model, texts }),
-    parse: json => json?.embeddings,
-  } : buildEmbeddingRequest(ep, model, texts);
+  const req = buildEmbeddingRequest(ep, model, texts);
   const resp = await fetchWithTimeoutRetry(
     req.endpoint,
     { method: 'POST', headers: req.headers, body: req.body },
@@ -186,7 +178,6 @@ async function embedBatch(ep: VectorEndpoint, model: string, texts: string[], si
   );
   if (!resp.ok) {
     const t = await resp.text().catch(() => '');
-    if (ep.useHostProxy && resp.status === 404) throw new EmbedError('Host embedding proxy unavailable: enable the installed Similharity server plugin or select direct requests.');
     throw new EmbedError(`embedding API ${resp.status}: ${t.slice(0, 200)}`);
   }
   const json = await resp.json();
@@ -326,7 +317,14 @@ async function rerankBatch(
   const json = await resp.json();
   const results = json?.results ?? json?.data;
   if (!Array.isArray(results)) throw new EmbedError('rerank 返回缺少 results 数组');
-  return results.map((r: any) => ({ index: r.index, score: r.relevance_score ?? r.score ?? 0 }));
+  return results.map((r: any) => {
+    const index = r?.index;
+    const score = r?.relevance_score ?? r?.score;
+    if (!Number.isInteger(index) || index < 0 || index >= documents.length || !Number.isFinite(score)) {
+      throw new EmbedError('Rerank response contains an invalid result.');
+    }
+    return { index, score };
+  });
 }
 
 /**

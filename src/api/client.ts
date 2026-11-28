@@ -24,6 +24,36 @@ export class ApiError extends Error {
   }
 }
 
+const PROXY_ERROR_STATUSES: Record<string, number> = {
+  'not found': 404,
+  'method not allowed': 405,
+  'too many requests': 429,
+  'internal server error': 500,
+  'bad gateway': 502,
+  'service unavailable': 503,
+  'gateway timeout': 504,
+};
+
+/** ST 的代理可能以 HTTP 200 返回上游错误，仅保留 HTTP 状态短语。 */
+export function completionProxyError(data: {
+  error?: { message?: string; status?: number; statusCode?: number } | string | boolean;
+  quota_error?: boolean;
+} | null): ApiError | null {
+  if (!data?.error) return null;
+  const error = data.error;
+  const detail = typeof error === 'object' ? error : null;
+  const message = detail?.message || (typeof error === 'string' ? error : '副 API 返回错误');
+  const status = detail?.status ?? detail?.statusCode
+    ?? (data.quota_error ? 429 : PROXY_ERROR_STATUSES[message.trim().toLowerCase()]);
+  return new ApiError(message, status);
+}
+
+export async function completionProxyStatus(response: Response): Promise<number> {
+  if (!response.ok) return response.status;
+  const data = await response.clone().json().catch(() => null);
+  return completionProxyError(data)?.status ?? response.status;
+}
+
 /**
  * 规范化 OpenAI 兼容 base url:
  * - 用户填完整 /chat/completions 时只去掉端点后缀;
@@ -138,7 +168,8 @@ export function buildRequestBody(
   reverseProxy: string,
   stream: boolean,
 ): Record<string, unknown> {
-  const effort = channel.reasoningEffort?.trim() ?? '';
+  const excluded = (channel.excludeParams ?? []).map(param => param.trim());
+  const effort = excluded.includes('reasoning_effort') ? '' : channel.reasoningEffort?.trim() ?? '';
   const common = {
     model: channel.model,
     messages,
@@ -170,10 +201,7 @@ export function buildRequestBody(
   // 排除参数:把用户指定的字段从 body 删掉,规避不接受这些参数的兼容端点报错。
   // 注:固定路由字段(chat_completion_source/reverse_proxy 等)不应被删,但全凭用户填写,
   // 这里只做忠实剔除——文案会提示填采样参数名(temperature/max_tokens/...)。
-  for (const p of channel.excludeParams ?? []) {
-    const key = p.trim();
-    if (key) delete body[key];
-  }
+  for (const param of excluded) delete body[param];
   return body;
 }
 
@@ -205,16 +233,15 @@ async function requestCompletionAtUrl(
     }
 
     // 流式:按 SSE 增量拼接;非流式:直接解析 JSON。
-    if (stream) {
+    if (stream && !resp.headers?.get('content-type')?.includes('application/json')) {
       const content = await readSseContent(resp);
       if (!content) throw new ApiError('副 API 返回空内容');
       return content;
     }
 
     const data = await resp.json();
-    if (data?.error) {
-      throw new ApiError(data.error.message || '副 API 返回错误');
-    }
+    const error = completionProxyError(data);
+    if (error) throw error;
 
     const content = extractContent(data);
     if (!content) throw new ApiError('副 API 返回空内容');
@@ -353,25 +380,28 @@ const STATUS_URL = '/api/backends/chat-completions/status';
  */
 export async function fetchModels(
   channel: Pick<ApiChannel, 'url' | 'key'> & Partial<Pick<ApiChannel, 'timeoutSec'>>,
+  vectorRole?: 'embedding' | 'rerank' | 'queryRewrite',
 ): Promise<string[]> {
   const ctx = getContext();
   if (!ctx) throw new ApiError('SillyTavern 上下文不可用');
   if (!channel.url) throw new ApiError('请先填写 API 地址');
 
-  const body = {
-    chat_completion_source: 'openai',
-    reverse_proxy: normalizeUrl(channel.url),
-    proxy_password: channel.key || '',
-  };
-
+  const root = normalizeUrl(vectorRole ? channel.url.replace(/\/(?:embeddings|rerank)\/?$/i, '') : channel.url);
+  const nanoGpt = /^https:\/\/(?:api\.)?nano-gpt\.com(?:\/|$)/i.test(root);
+  const catalog = nanoGpt && (vectorRole === 'embedding' || vectorRole === 'rerank')
+    ? `${root}/${vectorRole}-models` : null;
   const timeoutSec = validTimeoutSec(channel.timeoutSec);
   return withTimeout(timeoutSec, undefined, '拉取模型', async signal => {
-    const resp = await fetch(STATUS_URL, {
-      method: 'POST',
-      headers: ctx.getRequestHeaders(),
-      body: JSON.stringify(body),
-      signal,
-    });
+    const resp = catalog
+      ? await fetch(catalog, { headers: { Authorization: `Bearer ${channel.key || ''}` }, signal })
+      : await fetch(STATUS_URL, {
+        method: 'POST',
+        headers: ctx.getRequestHeaders(),
+        body: JSON.stringify({
+          chat_completion_source: 'openai', reverse_proxy: root, proxy_password: channel.key || '',
+        }),
+        signal,
+      });
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => '');

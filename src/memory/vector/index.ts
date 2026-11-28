@@ -12,7 +12,8 @@
  */
 
 import { getContext, type STMessage } from '@/st/context';
-import { apiSettings, engineActiveHere } from '@/api/settings';
+import { apiSettings, engineActiveHere, resolveVectorModel } from '@/api/settings';
+import { trackActiveChat } from '@/st/chatScope';
 import type { VecItem, VecPayloadItem } from '@/api/baibaoku';
 import { resetVectorStoreProbe, vecClearScope, vecReconcile, vecUpdatePayload, vecUpsert } from './store';
 import { getLeaf, leafValid } from '../apply';
@@ -23,7 +24,7 @@ import { embedTexts, encodeFloat32Base64 } from './embed';
 import { currentChatId, currentVectorDb } from './scope';
 import { invalidateRecallCache } from './cache';
 
-/** 轻量稳定 hash(FNV-1a,16 进制);叶子摘要文本变了 hash 即变,触发重 embed。 */
+/** 轻量稳定 hash(FNV-1a,16 进制)。 */
 function docHashOf(text: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
@@ -77,7 +78,7 @@ function seedLeafIds(): Set<string> {
 }
 
 /** 扫当前 chat 收集所有有效叶子的索引素材(种子叶子除外)。 */
-function collectLeaves(chat: STMessage[]): LeafForIndex[] {
+function collectLeaves(chat: STMessage[], embeddingKey: string): LeafForIndex[] {
   const seeds = seedLeafIds();
   const out: LeafForIndex[] = [];
   for (let i = 0; i < chat.length; i++) {
@@ -91,7 +92,7 @@ function collectLeaves(chat: STMessage[]): LeafForIndex[] {
     const storyTime = leafStoryTime(leaf);
     out.push({
       leafId: leaf.id,
-      docHash: docHashOf(document),
+      docHash: docHashOf(JSON.stringify([embeddingKey, document])),
       payloadHash: payloadHashOf(mesFull, storyTime),
       document,
       // 存近乎原文:只预剥思维链(确定性噪声,省空间且零风险),其余清洗(自定义标签等)
@@ -125,13 +126,21 @@ export function vectorIndexableHere(): boolean {
  * 把当前聊天的叶子同步进向量库(增量)。可被防抖 schedule 或手动「重建索引」直接调用。
  * @returns 本轮重新生成向量与仅更新附属数据的条数。
  */
+function embeddingIdentity(): string {
+  const { url, model } = resolveVectorModel('embedding');
+  return JSON.stringify([url.trim().replace(/\/+$/, ''), model]);
+}
+
 export async function syncVectorIndex(signal?: AbortSignal): Promise<VectorSyncResult> {
   if (!vectorIndexableHere()) return { embedded: 0, payloadUpdated: 0 };
   const database = currentVectorDb();
   const chatId = currentChatId();
   if (!database || !chatId) return { embedded: 0, payloadUpdated: 0 };
   const scope = `chat:${chatId}`;
-  const taskKey = `${database}\0${scope}`;
+  const embeddingKey = embeddingIdentity();
+  const isCurrent = trackActiveChat();
+  const canIndex = () => isCurrent() && embeddingIdentity() === embeddingKey;
+  const taskKey = JSON.stringify([database, scope, embeddingKey]);
   if (indexingPromise) {
     if (indexingKey === taskKey) return indexingPromise;
     // 上一聊天正在收尾时先等它结束，再按新聊天重新取上下文，绝不把新叶子写进旧 scope。
@@ -144,8 +153,8 @@ export async function syncVectorIndex(signal?: AbortSignal): Promise<VectorSyncR
     let passRevision: number;
     do {
       passRevision = mutationRevision;
-      if (currentVectorDb() !== database || currentChatId() !== chatId) break;
-      const leaves = collectLeaves(getContext()?.chat ?? []);
+      if (!canIndex()) break;
+      const leaves = collectLeaves(getContext()?.chat ?? [], embeddingKey);
       const present = leaves.map(l => ({
         leafId: l.leafId,
         docHash: l.docHash,
@@ -157,14 +166,17 @@ export async function syncVectorIndex(signal?: AbortSignal): Promise<VectorSyncR
       // 后端对账删掉了陈旧条目（如用户经 ST 原生删楼、叶子随之消失）→ 召回依赖的内容已变，
       // 立即失效缓存，避免后续复用含已删记忆的旧注入。
       if (deleted > 0) invalidateRecallCache();
+      if (!canIndex()) break;
       const missingSet = new Set(missing);
       const staleSet = new Set(stalePayload);
       total.embedded += await embedAndUpsert(
         database,
         scope,
         leaves.filter(l => missingSet.has(l.leafId)),
+        canIndex,
         signal,
       );
+      if (!canIndex()) break;
       total.payloadUpdated += await updatePayload(
         database,
         scope,
@@ -184,9 +196,10 @@ export async function syncVectorIndex(signal?: AbortSignal): Promise<VectorSyncR
 }
 
 /** embed 一批叶子并 upsert 到指定 scope;返回实际写入条数。embedTexts 内部按 64 分批。 */
-async function embedAndUpsert(database: string, scope: string, todo: LeafForIndex[], signal?: AbortSignal): Promise<number> {
+async function embedAndUpsert(database: string, scope: string, todo: LeafForIndex[], canIndex: () => boolean, signal?: AbortSignal): Promise<number> {
   if (!todo.length) return 0;
   const vectors = await embedTexts(todo.map(l => l.document), signal);
+  if (!canIndex()) return 0;
   const items: VecItem[] = todo.map((l, i) => {
     const vec = vectors[i];
     return {
@@ -202,6 +215,7 @@ async function embedAndUpsert(database: string, scope: string, todo: LeafForInde
     };
   });
   await vecUpsert(database, scope, items);
+  invalidateRecallCache();
   return items.length;
 }
 

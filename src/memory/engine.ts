@@ -4,6 +4,7 @@ import { apiSettings, engineActiveHere, getChannelForTask } from '@/api/settings
 import type { TaskType } from '@/api/settings';
 import type { STMessage, WorldInfoEntry } from '@/st/context';
 import { getContext, getCheckWorldInfo, getEjsTemplate, setMessageText } from '@/st/context';
+import { trackActiveChat } from '@/st/chatScope';
 import { toast } from '@/st/toast';
 import { addSummary, classifyNpcPresence, deriveMemory, finalizeDelta, fmtVarOpsInline, getLeaf, invalidateSummaryAncestors, itemChangesOf, leafValid, makeLeafId, pruneBrokenComps, syncItemLogFromMessage } from './apply';
 import { selectKnowledgeForSummary } from './knowledge';
@@ -547,6 +548,7 @@ export async function handleGenerationIntercept(
   if (!chatId) return false; // 欢迎页:无聊天不拦
   const chat = ctx.chat ?? [];
   normalizeBacklogNotices(chat); // 兼容升级前已存在但尚未标记的提示楼
+  const isCurrent = trackActiveChat(ctx);
   const skipLastAi = shouldSkipLastAiForGeneration(chat, type);
 
   // 开场白特判(不拦,只等):开场白无时间标签、又还没摘时,先摘它建立时间锚点,再放行首次生成。
@@ -563,6 +565,7 @@ export async function handleGenerationIntercept(
       toast('正在为开场白建立时间锚点,请稍候…', 'info');
       await runSummary(opening);
     }
+    if (!isCurrent()) { abort(true); return true; }
     // 摘要落盘后 refreshInjection 已把「当前时间」刷成开场白时间;继续走洞判定(通常放行)。
   }
 
@@ -576,6 +579,7 @@ export async function handleGenerationIntercept(
   if (holes.length === 1 && !busy) {
     toast('正在补摘前一楼层,请稍候…', 'info');
     await runSummary(holes[0]);
+    if (!isCurrent()) { abort(true); return true; }
     holes = holesExceptLast(chat);
     if (holes.length === 0) return false;
   }
@@ -602,7 +606,7 @@ export async function handleGenerationIntercept(
       await exec(`/sendas name="柏宝书" ${text}`);
       // /sendas 产物在 ST 中是普通非用户消息(is_system=false、无 extra.type),必须主动标记,
       // 否则它会被下一轮当成真实 AI 楼再次要求补摘。
-      normalizeBacklogNotices(chat);
+      if (isCurrent()) normalizeBacklogNotices(chat);
     } catch (e) {
       engineState.lastError = `积压提示楼插入失败: ${e instanceof Error ? e.message : String(e)}`;
     }
@@ -611,9 +615,10 @@ export async function handleGenerationIntercept(
 }
 
 /** 摘要后的统一收尾:同步滑动隐藏 + 刷新注入(自动隐藏已并入摘要流程,不再有独立开关) */
-async function afterSummaryHideAndInject(chat: STMessage[]): Promise<void> {
-  await syncWindowHiddenState(chat);
-  refreshInjection();
+async function afterSummaryHideAndInject(chat: STMessage[], isCurrent = trackActiveChat()): Promise<void> {
+  if (!isCurrent()) return;
+  await syncWindowHiddenState(chat, isCurrent);
+  if (isCurrent()) refreshInjection();
 }
 
 /**
@@ -646,12 +651,14 @@ export async function checkAutoSummary(): Promise<void> {
   const chat = ctx.chat ?? [];
   if (chat.length === 0) { console.log('[柏宝书] 早退:chat 为空'); return; }
 
+  const isCurrent = trackActiveChat(ctx);
   const floors = pendingAiFloors(chat);
   console.log('[柏宝书] 待摘要楼层 =', floors);
   for (const floor of floors) {
+    if (!isCurrent()) return;
     await runSummary(floor);
   }
-  await afterSummaryHideAndInject(chat);
+  await afterSummaryHideAndInject(chat, isCurrent);
 }
 
 /**
@@ -666,8 +673,9 @@ export async function summarizeFloor(floor: number): Promise<void> {
   const chat = ctx.chat ?? [];
   if (importedHistoryCovers(floor)) return;
   if (!isAiFloor(chat[floor]) || leafValid(chat[floor])) return;
+  const isCurrent = trackActiveChat(ctx);
   await runSummary(floor);
-  await afterSummaryHideAndInject(chat);
+  await afterSummaryHideAndInject(chat, isCurrent);
 }
 
 /**
@@ -686,11 +694,12 @@ export async function regenerateFloor(floor: number): Promise<boolean> {
   const oldLeaf = getLeaf(chat[floor]);
   if (!oldLeaf) return false;
 
+  const isCurrent = trackActiveChat(ctx);
   try {
     await runSummary(floor, { replaceLeaf: oldLeaf, checkResummary: false });
-    return getLeaf(chat[floor]) !== oldLeaf && !engineState.lastError;
+    return isCurrent() && getLeaf(chat[floor]) !== oldLeaf && !engineState.lastError;
   } finally {
-    await afterSummaryHideAndInject(chat);
+    await afterSummaryHideAndInject(chat, isCurrent);
   }
 }
 
@@ -741,18 +750,15 @@ async function maybeSummarizePrevAi(replyFloor: number): Promise<void> {
   if (stream?.messageId === replyFloor && (stream.isStopped || stream.abortController?.signal.aborted)) return;
   if (!engineActiveHere() || !apiSettings.autoSummaryEnabled) return;
 
+  const isCurrent = trackActiveChat(ctx);
   while (currentRun) await currentRun;
-  const active = getContext();
-  if (active?.getCurrentChatId?.() !== chatId || active.chat !== chat || chat[replyFloor] !== reply) return;
+  if (!isCurrent() || chat[replyFloor] !== reply) return;
   if (busy || !engineActiveHere() || !apiSettings.autoSummaryEnabled) return;
 
   const pending = pendingAiFloors(chat).filter(floor => floor < replyFloor);
   if (pending.length > 1) return; // 多个旧缺口仍由用户处理,避免跳摘。
   if (pending.length === 1) await runSummary(pending[0]);
-  const current = getContext();
-  if (current?.getCurrentChatId?.() === chatId && current.chat === chat) {
-    await afterSummaryHideAndInject(chat);
-  }
+  await afterSummaryHideAndInject(chat, isCurrent);
 }
 
 /** 把递增的索引列表合并成连续区间(供 /hide 0-3 这种批量参数用) */
@@ -775,7 +781,7 @@ export function coalesceRanges(indices: number[]): Array<[number, number]> {
  * /unhide,同时用 extra.bbs_hidden 私有标记区分「我们隐藏的」与「ST 原生系统楼」。
  * 只隐藏已被摘要覆盖的,绝不制造信息黑洞。
  */
-async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
+async function syncWindowHiddenState(chat: STMessage[], isCurrent = trackActiveChat()): Promise<void> {
   const keepStart = resolveKeepStart(chat);
   const covered = coveredSet(chat);
   const imported = importedHistoryRanges();
@@ -801,6 +807,7 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
   const exec = ctx.executeSlashCommandsWithOptions;
   if (typeof exec === 'function') {
     for (const [start, end] of coalesceRanges(toUnhide)) {
+      if (!isCurrent()) return;
       const arg = start === end ? `${start}` : `${start}-${end}`;
       try {
         for (let i = start; i <= end; i++) {
@@ -811,6 +818,7 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
         }
         await exec(`/unhide ${arg}`);
       } catch (e) {
+        if (!isCurrent()) return;
         // /unhide 失败则回退到直接写 is_system,保证取消隐藏一定落地
         for (let i = start; i <= end; i++) {
           const m = chat[i];
@@ -826,12 +834,14 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
     }
 
     for (const [start, end] of coalesceRanges(toHide)) {
+      if (!isCurrent()) return;
       const arg = start === end ? `${start}` : `${start}-${end}`;
       try {
         // 预写私有标记 + 内存态,防止 /hide 异步期间的竞态 saveChat 覆盖
         for (let i = start; i <= end; i++) if (chat[i]) chat[i].extra = { ...(chat[i].extra ?? {}), bbs_hidden: true };
         await exec(`/hide ${arg}`);
       } catch (e) {
+        if (!isCurrent()) return;
         // /hide 失败则回退到直接写 is_system,保证隐藏一定落地
         for (let i = start; i <= end; i++) if (chat[i]) chat[i].is_system = true;
         engineState.lastError = `/hide ${arg} 失败: ${e instanceof Error ? e.message : String(e)}`;
@@ -856,7 +866,7 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
     }
     try {
       await ctx.saveChat();
-      await ctx.reloadCurrentChat();
+      if (isCurrent()) await ctx.reloadCurrentChat();
     } catch {
       /* 刷新失败不致命 */
     }
@@ -896,13 +906,18 @@ async function sendAndParse<T>(
   send: (messages: ChatMsg[]) => Promise<string>,
   messages: ChatMsg[],
   parse: (raw: string) => T,
-): Promise<T> {
+  isCurrent: () => boolean,
+): Promise<T | undefined> {
   const maxRetries = Math.max(0, apiSettings.summaryMaxRetries | 0);
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (!isCurrent()) return;
     try {
-      return parse(await send(messages));
+      const raw = await send(messages);
+      if (!isCurrent()) return;
+      return parse(raw);
     } catch (e) {
+      if (!isCurrent()) return;
       lastErr = e;
       if (attempt < maxRetries) {
         console.log(`[柏宝书] 第 ${attempt + 1} 次尝试失败,重试:`, e instanceof Error ? e.message : String(e));
@@ -1055,6 +1070,9 @@ async function summarizeFloorWork(
   const chatId = ctx.getCurrentChatId?.() ?? null;
   const target = chat[aiFloor];
   const { mes, swipe_id: swipe } = target;
+  const isCurrent = trackActiveChat(ctx);
+  const canSave = () => isCurrent() && chat[aiFloor] === target && target.mes === mes
+    && target.swipe_id === swipe && isAiFloor(target);
   const source = presenceSource(chat, aiFloor, chatId, ctx.groupId == null ? null : String(ctx.groupId));
   const covered = options.replaceLeaf ? coveredBeforeFloor(chat, aiFloor) : coveredSet(chat);
   const targets = floorTargets(chat, aiFloor, covered);
@@ -1070,6 +1088,7 @@ async function summarizeFloorWork(
   const history = renderHistoryNodes(selectHistoryNodesBefore(memory.summaries, chat, beforeIndex));
 
   const worldInfo = await fetchWorldInfo(chat, targets, ctx.name1, ctx.name2);
+  if (!canSave()) return false;
   const charCard = fetchCharCard();
   const persona = fetchUserPersona();
 
@@ -1133,11 +1152,8 @@ async function summarizeFloorWork(
       throw new Error(raw.trim() ? '摘要失败:AI道歉或掉格式' : '摘要失败:AI空回');
     }
     return { ...d, summary } as SummaryDelta & { summary: string };
-  });
-
-  const active = getContext();
-  if (active?.chat !== chat || (active.getCurrentChatId?.() ?? null) !== chatId
-    || chat[aiFloor] !== target || target.mes !== mes || target.swipe_id !== swipe) return false;
+  }, canSave);
+  if (!delta || !canSave()) return false;
 
   applyLeafForFloor(chat, aiFloor, delta, stateBefore, options.replaceLeaf, knowledgeShown, source);
   engineState.lastRunAt = Date.now();
@@ -1244,6 +1260,9 @@ async function summarizeBatchWork(
 ): Promise<void> {
   const ctx = getContext();
   if (!ctx) throw new Error('无 ST 上下文');
+  const isCurrent = trackActiveChat(ctx);
+  const targetsAtStart = block.map(floor => chat[floor]);
+  const canSave = () => isCurrent() && block.every((floor, i) => chat[floor] === targetsAtStart[i]);
   const covered = coveredSet(chat);
 
   // 块开头之前的状态/历史/世界书(整块统一口径,只取一次)
@@ -1263,6 +1282,7 @@ async function summarizeBatchWork(
 
   // 世界书按整块合并正文激活一次(省去逐楼激活)
   const worldInfo = await fetchWorldInfo(chat, allTargets, ctx.name1, ctx.name2);
+  if (!canSave()) return;
   const charCard = fetchCharCard();
   const persona = fetchUserPersona();
 
@@ -1309,7 +1329,8 @@ async function summarizeBatchWork(
       throw new Error('批量摘要失败:有楼层缺 summary');
     }
     return cleaned as Array<SummaryDelta & { summary: string }>;
-  });
+  }, canSave);
+  if (!list || !canSave()) return;
 
   // 逐楼落叶(块内顺序,严格按 block 升序)。批量只取 summary + 起止时间:
   // 显式剥掉 items/plans/location —— 这些跨多楼难保顺序正确(易致计划/时间错乱),
@@ -1353,6 +1374,8 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
   const ctx = getContext();
   if (!ctx) return { done: 0, total: 0, cancelled: false };
   const chat = ctx.chat ?? [];
+  const isCurrent = trackActiveChat(ctx);
+  const shouldStop = () => batchState.cancelRequested || !isCurrent();
 
   // 目标楼层:显式传入则过滤成「当前确实待摘的 AI 楼」(防陈旧),否则取全部待摘
   const pending = new Set(pendingAiFloors(chat));
@@ -1378,13 +1401,14 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
   let cancelled = false;
   try {
     for (const block of batches) {
-      if (batchState.cancelRequested) { cancelled = true; break; }
+      if (shouldStop()) { cancelled = true; break; }
       try {
         await summarizeBatchWork(chat, block, sender);
       } catch (e) {
         // 整块失败(已含重试)→ 回退:逐楼单独摘。单楼也可能失败(写 lastError),失败楼留作待摘,不中断后续。
         console.log('[柏宝书] 批量块失败,回退逐楼:', e instanceof Error ? e.message : String(e));
         for (const f of block) {
+          if (shouldStop()) break;
           if (!isAiFloor(chat[f]) || leafValid(chat[f])) continue; // 已被填或非 AI 楼:跳过
           try {
             await summarizeFloorWork(chat, f, sender);
@@ -1393,12 +1417,14 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
           }
         }
       }
+      if (!isCurrent()) { cancelled = true; break; }
       // 本块产出的已落叶楼计入进度(只数确实落上叶子的,失败楼不计)
       done = floors.filter(f => leafValid(chat[f])).length;
       batchState.done = done;
     }
+    cancelled ||= shouldStop();
     // 连锁触发总结(可能跨多层),失败写 lastError 不影响已落叶子
-    await checkResummary();
+    if (!cancelled) await checkResummary();
   } catch (e) {
     engineState.lastError = e instanceof Error ? e.message : String(e);
   } finally {
@@ -1407,7 +1433,8 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
     batchState.running = false;
     batchState.cancelRequested = false;
   }
-  await afterSummaryHideAndInject(chat);
+  if (!isCurrent()) cancelled = true;
+  await afterSummaryHideAndInject(chat, isCurrent);
   return { done, total, cancelled };
 }
 
@@ -1507,6 +1534,7 @@ export async function checkResummary(): Promise<number> {
   const ctx = getContext();
   if (!ctx) return 0;
   const chat = ctx.chat ?? [];
+  const isCurrent = trackActiveChat(ctx);
 
   let made = 0; // 本次连锁共生成的总结条数
 
@@ -1556,7 +1584,8 @@ export async function checkResummary(): Promise<number> {
           throw new Error(raw.trim() ? `${what}失败:AI道歉或掉格式` : `${what}失败:AI空回`);
         }
         return { summary };
-      });
+      }, isCurrent);
+      if (!delta || !isCurrent()) return made;
 
       // 生成上层节点收纳这批(**不删 batch**),时间戳取批内最新,排在它们之后
       const newCreatedAt = Math.max(...batch.map(s => s.createdAt)) + 1;
@@ -1653,6 +1682,7 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
   const ctx = getContext();
   if (!ctx) return { made: 0, error: '无 ST 上下文' };
   const chat = ctx.chat ?? [];
+  const isCurrent = trackActiveChat(ctx);
 
   const all = collectSelectableNodes(chat);
   const picked: SelectableNode[] = [];
@@ -1716,7 +1746,8 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
         throw new Error(raw.trim() ? `${what}失败:AI道歉或掉格式` : `${what}失败:AI空回`);
       }
       return { summary };
-    });
+    }, isCurrent);
+    if (!delta || !isCurrent()) return { made: 0 };
 
     // 时间范围:picked 已按楼层升序 → 首个有起始的作 start,末个有结束的作 end(同 checkResummary)
     const timeStart = picked.find(s => s.timeStart)?.timeStart;
@@ -1739,7 +1770,7 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
     busy = false;
     engineState.running = false;
   }
-  await afterSummaryHideAndInject(chat);
+  await afterSummaryHideAndInject(chat, isCurrent);
   return { made: 1 };
 }
 

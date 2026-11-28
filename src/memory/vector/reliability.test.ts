@@ -63,23 +63,6 @@ it('recall stops after index failure, clears stale recall, and does not spend a 
     expect(prompts.get('baibai_book_memory_history')).toBe('Ari returned the ribbon.');
 });
 
-it('host proxy preserves selected endpoint/model and CSRF headers; never falls back after failure', async () => {
-    setup();
-    const ctx = host.getContext() as any;
-    ctx.getRequestHeaders = () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'synthetic' });
-    settings.apiSettings.vector.embedding.useHostProxy = true;
-    const request = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ embeddings: [[1, 0, 0]] }) });
-    vi.stubGlobal('fetch', request);
-    expect((await embedTexts(['Ari speaks softly.']))[0]).toEqual(Float32Array.from([1, 0, 0]));
-    const [url, options] = request.mock.calls[0];
-    expect(url).toBe('/api/plugins/similharity/batch-embeddings');
-    expect(options.headers['X-CSRF-Token']).toBe('synthetic');
-    expect(JSON.parse(options.body)).toMatchObject({ source: 'vllm', apiUrl: 'http://embedding.invalid/v1', model: 'fixture' });
-    request.mockClear().mockResolvedValue({ ok: false, status: 404, text: async () => '' });
-    await expect(embedTexts(['Ari'])).rejects.toThrow('Host embedding proxy unavailable');
-    expect(request).toHaveBeenCalledTimes(1);
-});
-
 it('duplicate embedding response indexes cannot assign the wrong memory vector', async () => {
     setup();
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ data: [{ index: 0, embedding: [1, 0] }, { index: 0, embedding: [0, 1] }] }) }));

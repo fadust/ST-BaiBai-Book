@@ -354,7 +354,7 @@ async function pullVecModels(role: VectorRole) {
   vecLoadingModels.value[role] = true;
   vecModelMsg.value[role] = '';
   try {
-    const list = await fetchModels({ url: ep.url, key: ep.key, timeoutSec: ep.timeoutSec });
+    const list = await fetchModels(ep, role);
     vecModels.value[role] = list;
     if (list.length && !apiSettings.vector[role].model) apiSettings.vector[role].model = list[0];
     if (!list.length) vecModelMsg.value[role] = '未返回任何模型';
@@ -1220,10 +1220,6 @@ function exportPublicApiDocument() {
           <div class="bbs-vec-ep-outer">
             <div class="bbs-vec-ep-inner">
           <div class="bbs-vec-ep-body">
-          <label v-if="role.key === 'embedding'" class="bbs-field-hint">
-            <input type="checkbox" v-model="apiSettings.vector.embedding.useHostProxy" />
-            Send embeddings through SillyTavern (requires the Similharity server plugin; keeps this endpoint and model).
-          </label>
           <p v-if="role.key !== 'embedding'" class="bbs-field-hint">地址 / 密钥留空即复用 Embedding;模型仍需各自填写。</p>
 
           <label class="bbs-modal-field">

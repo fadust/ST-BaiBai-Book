@@ -15,7 +15,7 @@
 
 import type { STMessage } from '@/st/context';
 import { getContext } from '@/st/context';
-import { GENERATE_URL } from '@/api/client';
+import { completionProxyError, completionProxyStatus, GENERATE_URL } from '@/api/client';
 import { apiSettings, resolveVectorModel } from '@/api/settings';
 import { deriveMemory, getLeaf, leafValid } from '../apply';
 import { resolveKeepStart } from '../engine';
@@ -246,15 +246,15 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
         tool_choice: 'none',
       }),
     },
-    { timeoutSec: ep.timeoutSec, retries: ep.retries, label: 'Query 重写', externalSignal: signal },
+    { timeoutSec: ep.timeoutSec, retries: ep.retries, label: 'Query 重写', externalSignal: signal, readStatus: completionProxyStatus },
   );
   if (!resp.ok) {
     const t = await resp.text().catch(() => '');
     throw new Error(`Query 重写 API ${resp.status}: ${t.slice(0, 200)}`);
   }
   const json = await resp.json();
-  // ST 把上游报错包成 200 + { error }:上游 5xx/429 因此不再触发自动重试(超时/网络异常照旧重试)
-  if (json?.error) throw new Error(`Query 重写 API 错误:${json.error.message || '未知错误'}`);
+  const error = completionProxyError(json);
+  if (error) throw error;
   const content = json?.choices?.[0]?.message?.content;
   const raw = typeof content === 'string' ? content : '';
   if (!raw.trim()) throw new Error('Query 重写返回空内容');
